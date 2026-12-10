@@ -14,8 +14,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("轻鼠电量 LiteMouseBat")]
 [assembly: AssemblyDescription("多品牌无线鼠标状态栏实时电量监控（6 大免驱协议 · 纯透明融于任务栏）")]
 [assembly: AssemblyProduct("轻鼠电量 LiteMouseBat")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 namespace LiteMouseBat
 {
@@ -340,8 +340,8 @@ namespace LiteMouseBat
 
         public static bool WriteAndReadOverlapped(IntPtr h, byte[] writeBuf, byte[] readBuf, int timeoutMs, Func<byte[], bool> matcher)
         {
-            IntPtr wEvt = NativeWin.CreateEvent(IntPtr.Zero, true, false, null);
-            IntPtr rEvt = NativeWin.CreateEvent(IntPtr.Zero, true, false, null);
+            IntPtr wEvt = NativeWin.CreateEvent(IntPtr.Zero, false, false, null);
+            IntPtr rEvt = NativeWin.CreateEvent(IntPtr.Zero, false, false, null);
             try
             {
                 NativeWin.HidD_FlushQueue(h);
@@ -351,7 +351,7 @@ namespace LiteMouseBat
                 if (!NativeWin.WriteFile(h, writeBuf, (uint)writeBuf.Length, out written, ref wOv))
                 {
                     if (Marshal.GetLastWin32Error() != NativeWin.ERROR_IO_PENDING) return false;
-                    if (NativeWin.WaitForSingleObject(wEvt, 150) != 0)
+                    if (NativeWin.WaitForSingleObject(wEvt, 300) != 0)
                     {
                         NativeWin.CancelIoEx(h, IntPtr.Zero);
                         return false;
@@ -382,6 +382,42 @@ namespace LiteMouseBat
             finally
             {
                 if (wEvt != IntPtr.Zero) NativeWin.CloseHandle(wEvt);
+                if (rEvt != IntPtr.Zero) NativeWin.CloseHandle(rEvt);
+            }
+            return false;
+        }
+
+        public static bool SetFeatureAndReadOverlapped(IntPtr h, byte[] featBuf, byte[] readBuf, int timeoutMs, Func<byte[], bool> matcher)
+        {
+            IntPtr rEvt = NativeWin.CreateEvent(IntPtr.Zero, false, false, null);
+            try
+            {
+                NativeWin.HidD_FlushQueue(h);
+                if (!NativeWin.HidD_SetFeature(h, featBuf, featBuf.Length)) return false;
+
+                int deadline = Environment.TickCount + timeoutMs;
+                while (Environment.TickCount < deadline)
+                {
+                    int remain = Math.Max(20, deadline - Environment.TickCount);
+                    var rOv = new NativeOverlapped { EventHandle = rEvt };
+                    Array.Clear(readBuf, 0, readBuf.Length);
+                    uint bytesRead;
+                    bool ok = NativeWin.ReadFile(h, readBuf, (uint)readBuf.Length, out bytesRead, ref rOv);
+                    if (!ok)
+                    {
+                        if (Marshal.GetLastWin32Error() != NativeWin.ERROR_IO_PENDING) return false;
+                        if (NativeWin.WaitForSingleObject(rEvt, (uint)remain) != 0)
+                        {
+                            NativeWin.CancelIoEx(h, IntPtr.Zero);
+                            return false;
+                        }
+                        if (!NativeWin.GetOverlappedResult(h, ref rOv, out bytesRead, false)) return false;
+                    }
+                    if (bytesRead > 0 && matcher(readBuf)) return true;
+                }
+            }
+            finally
+            {
                 if (rEvt != IntPtr.Zero) NativeWin.CloseHandle(rEvt);
             }
             return false;
@@ -559,21 +595,170 @@ namespace LiteMouseBat
     }
 
     /// <summary>
-    /// Engine 2B: ATK 2.0 / NearLink (星闪) / NANO & 8K Receiver 64-byte Protocol
-    /// Supports ATK A9 Plus 2.0 NK (373B:1216 / 1224), ATK F1/X1/Z1 2.0, VXE/VGN newer 64-byte 0xFF05 receivers
-    /// UsagePage 0xFF05, In/Out = 64 bytes, ReportID 0x08 (or descriptor ReportID), Cmd: 7D 72 02 00 01 07 01
+    /// Engine 2B: ATK / VXE BITMOUSE NearLink (星闪) & 8K Nano Receiver Protocol
+    /// 1) BITMOUSE 64-byte (UsagePage 0xFF05, Usage 0x0001, Out=64, In>=8):
+    ///    Covers ATK A9 Plus 2.0 NK (373B:1216 dongle / 373B:1224 cable), VXE R1 NK (373B:1216 / 124C),
+    ///    ATK Zero (373B:1154 / 124F / 1155) and sibling 0xFF05 64-byte mice.
+    ///    Request: [08][checksum][72][02][00][target][cmd][01][00...]  (checksum = sum(req[2..63]) & 0xFF)
+    ///    Reply:   [08][72][status][seq][00][cmd][01][value]...        (status 0xFF = error)
+    ///    cmd 0x07 = battery percent (1..100), cmd 0x0F = charging flag (1 = charging), cmd 0x08 = Zero cable charging (2 = charging)
+    /// 2) ATK 8K Nano Dongle (373B:1178, UsagePage 0xFF10, Feat>=9, In>=11):
+    ///    Feature [00][82][00...] -> Input [82]...[r8: bit7=chg, bits0..6=pct][r9: link]
     /// </summary>
     internal static class Atk2Provider
     {
+        private static bool IsWiredBitmousePid(ushort pid)
+        {
+            return pid == 0x1224 || pid == 0x124C || pid == 0x1154;
+        }
+
+        private static bool IsKnownAtkNkPid(ushort pid)
+        {
+            return pid == 0x1216 || pid == 0x1224 || pid == 0x124C || pid == 0x1154 || pid == 0x124F || pid == 0x1155;
+        }
+
+        private static int QueryBitmouse(IntPtr h, int outLen, int inLen, byte rid, byte target, byte cmd, bool fixedChecksum7D, int timeoutMs)
+        {
+            byte[] req = new byte[outLen];
+            req[0] = rid;
+            req[2] = 0x72;
+            req[3] = 0x02;
+            req[4] = 0x00;
+            req[5] = target;
+            req[6] = cmd;
+            req[7] = 0x01;
+
+            if (fixedChecksum7D)
+            {
+                req[1] = 0x7D;
+            }
+            else
+            {
+                int sum = 0;
+                for (int i = 2; i < req.Length; i++) sum += req[i];
+                req[1] = (byte)(sum & 0xFF);
+            }
+
+            byte[] resp = new byte[inLen];
+            int resultVal = -1;
+            bool aborted = false;
+
+            bool got = HidScanner.WriteAndReadOverlapped(h, req, resp, timeoutMs, r =>
+            {
+                // Standard BITMOUSE reply: [rid][72][status][seq][00][cmd][01][value]...
+                if (r.Length >= 8 && r[0] == rid && r[1] == 0x72 && r[5] == cmd)
+                {
+                    if (fixedChecksum7D && r[6] != 0x01) return false;
+                    if (fixedChecksum7D ? (r[2] != 0x00) : (r[2] == 0xFF))
+                    {
+                        aborted = true;
+                        return true;
+                    }
+                    resultVal = r[7];
+                    return true;
+                }
+                // Fallback in case a driver omits ReportID prefix: [72][status][seq][00][cmd][01][value]...
+                if (r.Length >= 7 && r[0] == 0x72 && r[4] == cmd)
+                {
+                    if (fixedChecksum7D && r[5] != 0x01) return false;
+                    if (fixedChecksum7D ? (r[1] != 0x00) : (r[1] == 0xFF))
+                    {
+                        aborted = true;
+                        return true;
+                    }
+                    resultVal = r[6];
+                    return true;
+                }
+                return false;
+            });
+
+            return (got && !aborted) ? resultVal : -1;
+        }
+
         public static void Scan(List<HidInterfaceInfo> allHid, List<MouseBatteryState> results)
         {
             var seen = new HashSet<string>();
-            foreach (var dev in allHid)
-            {
-                bool knownVid = (dev.Vid == 0x373B || dev.Vid == 0x3554 || dev.Vid == 0x3710);
-                if (!knownVid || dev.UsagePage != 0xFF05 || dev.InLen < 32 || dev.OutLen < 32) continue;
 
-                string key = string.Format("ATK2_{0:X4}_{1:X4}", dev.Vid, dev.Pid);
+            // Prefer wired cable interfaces before wireless dongles so live charging takes priority
+            var ordered = new List<HidInterfaceInfo>();
+            foreach (var d in allHid) if (IsWiredBitmousePid(d.Pid)) ordered.Add(d);
+            foreach (var d in allHid) if (!IsWiredBitmousePid(d.Pid)) ordered.Add(d);
+
+            bool nkWiredReported = false;
+
+            foreach (var dev in ordered)
+            {
+                // Branch A: ATK 8K Nano Dongle (373B:1178, UsagePage 0xFF10)
+                if (dev.Vid == 0x373B && dev.Pid == 0x1178 && dev.UsagePage == 0xFF10 && dev.FeatLen >= 9 && dev.InLen >= 11)
+                {
+                    string key8k = "ATK8K_373B_1178";
+                    if (seen.Contains(key8k)) continue;
+                    IntPtr h8k = NativeWin.CreateFile(dev.Path, 0xC0000000, 3, IntPtr.Zero, 3, NativeWin.FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+                    if (h8k == new IntPtr(-1)) continue;
+                    try
+                    {
+                        byte[] feat = new byte[dev.FeatLen];
+                        feat[0] = 0x00;
+                        feat[1] = 0x82;
+                        byte[] resp = new byte[dev.InLen];
+                        if (HidScanner.SetFeatureAndReadOverlapped(h8k, feat, resp, 700, r => r.Length >= 10 && r[0] == 0x82))
+                        {
+                            seen.Add(key8k);
+                            bool linked = resp[9] != 0;
+                            int pct = resp[8] & 0x7F;
+                            bool chg = (resp[8] & 0x80) != 0;
+                            string name = !string.IsNullOrEmpty(dev.ProductName) ? dev.ProductName : "ATK 8K Nano 鼠标";
+                            if (linked && pct >= 1 && pct <= 100)
+                            {
+                                results.Add(new MouseBatteryState
+                                {
+                                    DeviceId = key8k,
+                                    DeviceName = name,
+                                    ProtocolTag = "2.4G ATK 8K",
+                                    ReceiverFound = true,
+                                    ValidFrame = true,
+                                    Online = true,
+                                    BatteryPercent = pct,
+                                    ChargingState = chg ? (pct >= 100 ? 2 : 1) : 0,
+                                    UpdatedAt = DateTime.Now
+                                });
+                            }
+                            else
+                            {
+                                results.Add(new MouseBatteryState
+                                {
+                                    DeviceId = key8k,
+                                    DeviceName = name,
+                                    ProtocolTag = "2.4G ATK 8K",
+                                    ReceiverFound = true,
+                                    ValidFrame = false,
+                                    Online = false,
+                                    BatteryPercent = -1,
+                                    ChargingState = 0,
+                                    UpdatedAt = DateTime.Now
+                                });
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        NativeWin.CloseHandle(h8k);
+                    }
+                    continue;
+                }
+
+                // Branch B: ATK / VXE BITMOUSE 64-byte NearLink & Zero protocol (UsagePage 0xFF05)
+                bool knownVid = (dev.Vid == 0x373B || dev.Vid == 0x3554 || dev.Vid == 0x3710);
+                if (!knownVid || dev.UsagePage != 0xFF05 || dev.OutLen < 64 || dev.InLen < 8) continue;
+
+                bool wired = IsWiredBitmousePid(dev.Pid);
+                // Avoid duplicate entry if NK mouse is plugged in via USB-C while its 1216 dongle is also plugged in
+                if (dev.Pid == 0x1216 && nkWiredReported) continue;
+
+                // Share stable DeviceId across cable + dongle for NearLink mice so sleep/charging state persists smoothly
+                string key = (dev.Vid == 0x373B && (dev.Pid == 0x1216 || dev.Pid == 0x1224 || dev.Pid == 0x124C))
+                    ? "ATKNK_373B_1216"
+                    : string.Format("ATK2_{0:X4}_{1:X4}", dev.Vid, dev.Pid);
                 if (seen.Contains(key)) continue;
 
                 IntPtr h = NativeWin.CreateFile(dev.Path, 0xC0000000, 3, IntPtr.Zero, 3, NativeWin.FILE_FLAG_OVERLAPPED, IntPtr.Zero);
@@ -581,85 +766,92 @@ namespace LiteMouseBat
 
                 try
                 {
-                    // Build candidate Report IDs: prefer descriptor's ReportID, then 0x08 (standard ATK 2.0), then 0x00
-                    var rptIds = new List<byte>();
-                    if (dev.OutReportId != 0) rptIds.Add(dev.OutReportId);
-                    if (!rptIds.Contains(0x08)) rptIds.Add(0x08);
-                    if (!rptIds.Contains(0x00)) rptIds.Add(0x00);
+                    bool isZero = (dev.Vid == 0x373B && (dev.Pid == 0x1154 || dev.Pid == 0x124F || dev.Pid == 0x1155));
+
+                    // Build candidate Report IDs: prefer 0x08 (standard BITMOUSE), then descriptor OutReportId if different
+                    var rptIds = new List<byte> { 0x08 };
+                    if (dev.OutReportId != 0 && !rptIds.Contains(dev.OutReportId)) rptIds.Add(dev.OutReportId);
+
+                    // Target byte: 0x01 for dongles and NK cable; ZeroCable (0x1154) uses 0x00; fallback 0x00 on other wired PIDs
+                    var targets = new List<byte>();
+                    if (dev.Pid == 0x1154) { targets.Add(0x00); targets.Add(0x01); }
+                    else if (wired) { targets.Add(0x01); targets.Add(0x00); }
+                    else { targets.Add(0x01); }
+
+                    int parsedPct = -1;
+                    int parsedChg = 0;
+                    byte matchedRid = 0x08;
+                    byte matchedTarget = 0x01;
 
                     foreach (byte rid in rptIds)
                     {
-                        byte[] req = new byte[dev.OutLen];
-                        req[0] = rid;
-                        req[1] = 0x7D; req[2] = 0x72; req[3] = 0x02; req[4] = 0x00; req[5] = 0x01; req[6] = 0x07; req[7] = 0x01;
-
-                        byte[] resp = new byte[dev.InLen];
-                        int parsedPct = -1;
-                        int parsedChg = 0;
-
-                        bool got = HidScanner.WriteAndReadOverlapped(h, req, resp, 220, r =>
+                        foreach (byte target in targets)
                         {
-                            // Match battery response frame (skip 0x0A non-battery frames; accept 0x05 battery frame)
-                            // Check both offset 1 (ReportID at [0], magic 7D 72 at [1..2]) and offset 0 (no ReportID prefix)
-                            if (r.Length >= 11 && r[1] == 0x7D && r[2] == 0x72 && r[3] == 0x05)
+                            int lvl = QueryBitmouse(h, dev.OutLen, dev.InLen, rid, target, 0x07, isZero, 700);
+                            if (lvl >= 1 && lvl <= 100)
                             {
-                                int pct = r[7];
-                                int mv = r[8] | (r[9] << 8);
-                                if (pct >= 1 && pct <= 100 && (mv == 0 || (mv >= 2800 && mv <= 4600)))
-                                {
-                                    parsedPct = pct;
-                                    if (r.Length > 10 && (r[10] == 1 || r[6] == 1)) parsedChg = 1;
-                                    return true;
-                                }
+                                parsedPct = lvl;
+                                matchedRid = rid;
+                                matchedTarget = target;
+                                break;
                             }
-                            if (r.Length >= 10 && r[0] == 0x7D && r[1] == 0x72 && r[2] == 0x05)
-                            {
-                                int pct = r[6];
-                                int mv = r[7] | (r[8] << 8);
-                                if (pct >= 1 && pct <= 100 && (mv == 0 || (mv >= 2800 && mv <= 4600)))
-                                {
-                                    parsedPct = pct;
-                                    if (r.Length > 9 && (r[9] == 1 || r[5] == 1)) parsedChg = 1;
-                                    return true;
-                                }
-                            }
-                            return false;
-                        });
-
-                        if (got && parsedPct >= 1 && parsedPct <= 100)
-                        {
-                            // Optional supplementary charging query (0x0F) on ATK 2.0 receivers
-                            if (parsedChg == 0)
-                            {
-                                byte[] chgReq = new byte[dev.OutLen];
-                                chgReq[0] = rid;
-                                chgReq[1] = 0x7D; chgReq[2] = 0x72; chgReq[3] = 0x02; chgReq[4] = 0x00; chgReq[5] = 0x01; chgReq[6] = 0x0F; chgReq[7] = 0x01;
-                                byte[] chgResp = new byte[dev.InLen];
-                                if (HidScanner.WriteAndReadOverlapped(h, chgReq, chgResp, 100, r =>
-                                    (r.Length >= 9 && r[1] == 0x7D && r[2] == 0x72 && (r[3] == 0x0F || r[6] == 0x0F))))
-                                {
-                                    if (chgResp[7] == 1 || chgResp[8] == 1) parsedChg = (parsedPct >= 100) ? 2 : 1;
-                                }
-                            }
-
-                            seen.Add(key);
-                            string name = !string.IsNullOrEmpty(dev.ProductName)
-                                ? dev.ProductName
-                                : string.Format("ATK 2.0 无线鼠标 ({0:X4}:{1:X4})", dev.Vid, dev.Pid);
-                            results.Add(new MouseBatteryState
-                            {
-                                DeviceId = key,
-                                DeviceName = name,
-                                ProtocolTag = "2.4G ATK 2.0",
-                                ReceiverFound = true,
-                                ValidFrame = true,
-                                Online = true,
-                                BatteryPercent = parsedPct,
-                                ChargingState = parsedChg,
-                                UpdatedAt = DateTime.Now
-                            });
-                            break;
                         }
+                        if (parsedPct >= 1) break;
+                    }
+
+                    string name = !string.IsNullOrEmpty(dev.ProductName)
+                        ? dev.ProductName
+                        : (dev.Pid == 0x1216 ? "ATK / VXE 星闪鼠标" : string.Format("ATK 2.0 无线鼠标 ({0:X4}:{1:X4})", dev.Vid, dev.Pid));
+
+                    if (parsedPct >= 1 && parsedPct <= 100)
+                    {
+                        if (isZero)
+                        {
+                            if (wired)
+                            {
+                                int zc = QueryBitmouse(h, dev.OutLen, dev.InLen, matchedRid, matchedTarget, 0x08, true, 300);
+                                if (zc == 0x02) parsedChg = (parsedPct >= 100) ? 2 : 1;
+                            }
+                        }
+                        else
+                        {
+                            int cf = QueryBitmouse(h, dev.OutLen, dev.InLen, matchedRid, matchedTarget, 0x0F, false, 350);
+                            if (cf == 1 || (wired && cf != 0))
+                                parsedChg = (parsedPct >= 100) ? 2 : 1;
+                        }
+
+                        seen.Add(key);
+                        if (wired && (dev.Pid == 0x1224 || dev.Pid == 0x124C)) nkWiredReported = true;
+
+                        results.Add(new MouseBatteryState
+                        {
+                            DeviceId = key,
+                            DeviceName = name,
+                            ProtocolTag = wired ? "ATK 星闪有线" : "ATK 星闪 2.4G",
+                            ReceiverFound = true,
+                            ValidFrame = true,
+                            Online = true,
+                            BatteryPercent = parsedPct,
+                            ChargingState = parsedChg,
+                            UpdatedAt = DateTime.Now
+                        });
+                    }
+                    else if (dev.Vid == 0x373B && IsKnownAtkNkPid(dev.Pid))
+                    {
+                        // Known ATK NearLink/Zero receiver is present, mouse is likely asleep — preserve last reading
+                        seen.Add(key);
+                        results.Add(new MouseBatteryState
+                        {
+                            DeviceId = key,
+                            DeviceName = name,
+                            ProtocolTag = wired ? "ATK 星闪有线" : "ATK 星闪 2.4G",
+                            ReceiverFound = true,
+                            ValidFrame = false,
+                            Online = false,
+                            BatteryPercent = -1,
+                            ChargingState = 0,
+                            UpdatedAt = DateTime.Now
+                        });
                     }
                 }
                 finally
@@ -1899,16 +2091,16 @@ namespace LiteMouseBat
         private void ShowSupportedInfo()
         {
             string info =
-                "轻鼠电量 LiteMouseBat v1.1（多品牌通用版）\n\n" +
+                "轻鼠电量 LiteMouseBat v1.1.1（多品牌通用版）\n\n" +
                 "内置 6 大免驱协议，插上接收器或连蓝牙自动识别：\n" +
                 "1. 狼蛛 / 泰凌微 2.4G（SC580 及同方案国产无线鼠标）\n" +
                 "2. CompX 17字节 2.4G（VGN 蜻蜓、VXE R1、迈从、Zaopin、攻击鲨等）\n" +
-                "3. ATK 2.0 / 星闪 NearLink 64字节（ATK A9 Plus 2.0 NK、F1/X1 2.0 NANO/8K 接收器）\n" +
+                "3. ATK BITMOUSE 星闪 NearLink / 8K Nano（ATK A9 Plus 2.0 NK、VXE R1 NK、ATK Zero / 8K 接收器）\n" +
                 "4. 罗技 HID++ 2.0（GPW 狗屁王、G304、G502、MX Master/Anywhere 等）\n" +
                 "5. 雷蛇 2.4G（毒蝰、炼狱蝰蛇、巴塞利斯蛇、八岐大蛇等）\n" +
                 "6. 全品牌蓝牙鼠标（Windows 原生蓝牙电量协议通吃）\n\n" +
                 "如果您的鼠标暂未识别，请右键点击「复制硬件诊断报告」发给开发者快速适配！";
-            MessageBox.Show(info, "轻鼠电量 LiteMouseBat v1.1 · 支持列表", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(info, "轻鼠电量 LiteMouseBat v1.1.1 · 支持列表", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void CopyDiagnosticReport()
@@ -1916,7 +2108,7 @@ namespace LiteMouseBat
             try
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("=== LiteMouseBat v1.1 Hardware Diagnostic Report ===");
+                sb.AppendLine("=== LiteMouseBat v1.1.1 Hardware Diagnostic Report ===");
                 var all = HidScanner.EnumerateAll();
                 foreach (var d in all)
                 {
@@ -1924,11 +2116,31 @@ namespace LiteMouseBat
                     {
                         sb.AppendLine(string.Format("VID={0:X4} PID={1:X4} UP={2:X4} U={3:X4} IN={4} OUT={5} FEAT={6} OUT_RID={7:X2} PROD={8}",
                             d.Vid, d.Pid, d.UsagePage, d.Usage, d.InLen, d.OutLen, d.FeatLen, d.OutReportId, d.ProductName));
+                        if ((d.Vid == 0x373B || d.Vid == 0x3554 || d.Vid == 0x3710) && d.UsagePage == 0xFF05 && d.OutLen >= 64 && d.InLen >= 8)
+                        {
+                            IntPtr ph = NativeWin.CreateFile(d.Path, 0xC0000000, 3, IntPtr.Zero, 3, NativeWin.FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+                            if (ph == new IntPtr(-1))
+                            {
+                                sb.AppendLine("  [FF05 Probe] Open failed, Win32Err=" + Marshal.GetLastWin32Error());
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    byte[] q = new byte[d.OutLen];
+                                    q[0] = 0x08; q[1] = 0x7D; q[2] = 0x72; q[3] = 0x02; q[5] = 0x01; q[6] = 0x07; q[7] = 0x01;
+                                    byte[] rx = new byte[d.InLen];
+                                    bool ok = HidScanner.WriteAndReadOverlapped(ph, q, rx, 500, r => r.Length >= 8);
+                                    sb.AppendLine("  [FF05 Probe] ok=" + ok + " rx=" + BitConverter.ToString(rx, 0, Math.Min(16, rx.Length)));
+                                }
+                                finally { NativeWin.CloseHandle(ph); }
+                            }
+                        }
                     }
                 }
                 sb.AppendLine("Detected count: " + _detectedDevices.Count);
                 foreach (var m in _detectedDevices)
-                    sb.AppendLine(string.Format("  -> {0} [{1}] bat={2} chg={3} on={4}", m.DeviceName, m.ProtocolTag, m.BatteryPercent, m.ChargingState, m.Online));
+                    sb.AppendLine(string.Format("  -> {0} [{1}] bat={2} chg={3} on={4} valid={5}", m.DeviceName, m.ProtocolTag, m.BatteryPercent, m.ChargingState, m.Online, m.ValidFrame));
                 Clipboard.SetText(sb.ToString());
                 MessageBox.Show("已将所有私有 HID 硬件接口参数复制到剪贴板，直接粘贴发给开发者即可快速适配！", "诊断报告已复制", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
